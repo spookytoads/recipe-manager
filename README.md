@@ -23,13 +23,15 @@ npm install
 
 # Add your FREE Gemini API key for PDF extraction & paste-and-parse
 cp .env.example .env.local
-# then edit .env.local and set VITE_GEMINI_API_KEY
+# then edit .env.local and set GEMINI_API_KEY (server-only, no VITE_ prefix)
 # (get a key at https://aistudio.google.com/apikey)
 
 npm run dev
 ```
 
-Open the printed `http://localhost:5173`. The app seeds 2–3 sample recipes on first load, so every section is demonstrable immediately — even without an API key. (The key is only needed for PDF upload and the "paste & parse" helper; manual entry by hand needs no key.)
+Open the printed `http://localhost:5173`. The app seeds 2–3 sample recipes on first load, so every section is demonstrable immediately.
+
+> **PDF/paste extraction runs through a serverless function (`/api/extract`)**, which plain `npm run dev` (Vite only) does not serve. To exercise extraction locally, run `vercel dev` instead (it serves both the app and the `/api` function and loads `GEMINI_API_KEY` from `.env.local`). Manual recipe entry needs no key or server.
 
 ### Available scripts
 
@@ -61,26 +63,27 @@ git push -u origin main
    - **Build Command:** `npm run build`
    - **Output Directory:** `dist`
    - **Root Directory:** `recipe-manager` (set this if the repo root is the parent folder)
-3. Under **Settings → Environment Variables**, add:
-   - **Name:** `VITE_GEMINI_API_KEY`
-   - **Value:** your free Gemini API key from [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
-   - Apply to **Production**, **Preview**, and **Development**.
+3. Under **Settings → Environment Variables**, add (apply each to **Production**, **Preview**, **Development**):
+   - **`GEMINI_API_KEY`** (⚠️ **no** `VITE_` prefix — this keeps it server-only): your free Gemini key from [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+   - **`VITE_SUPABASE_URL`** and **`VITE_SUPABASE_ANON_KEY`** (see Cloud sync below). These are client-side and safe to expose; the `/api/extract` function also uses them to verify each caller's sign-in.
 
 ### 3. Deploy
 
 Click **Deploy**. When it finishes, your app is live at a public Vercel URL (e.g. `https://recipe-manager-xyz.vercel.app`) accessible from any device — phone, tablet, or desktop.
 
-The included `vercel.json` rewrites all routes to `index.html` so client-side navigation works on refresh.
+The included `vercel.json` rewrites all routes **except `/api/*`** to `index.html`, so client-side navigation works on refresh while the serverless function stays reachable.
 
-## ⚠️ A note on the API key & security
+## 🔒 How the API key is protected
 
-This app reads `import.meta.env.VITE_GEMINI_API_KEY` and calls the Gemini API **directly from the browser**. Anything prefixed with `VITE_` is bundled into the client, so **the key is visible to anyone who uses the deployed site.** For a *free* key that's low-stakes — the worst case is someone using up your free daily quota, which you fix by regenerating the key in Google AI Studio. Fine for a personal/demo deployment.
+The Gemini key is **never in the browser bundle.** Instead:
 
-For a hardened public deployment, move the API call behind a serverless function so the key stays on the server:
+- **`api/extract.ts`** is a [Vercel Serverless Function](https://vercel.com/docs/functions) that holds the key server-side (`process.env.GEMINI_API_KEY`) and forwards requests to Gemini.
+- It **requires a valid Supabase session**: the browser sends the signed-in user's access token in the `Authorization` header, and the function verifies it with Supabase before calling Gemini. So **only signed-in users of this app can spend the Gemini quota** — not the whole internet, even though the site is public.
+- `src/lib/extraction.ts` calls `/api/extract` (with the token); it no longer talks to Gemini directly and holds no key.
 
-1. Create `api/extract.ts` (a [Vercel Serverless Function](https://vercel.com/docs/functions)) that reads `process.env.GEMINI_API_KEY` (no `VITE_` prefix) and forwards the request to Gemini.
-2. Point `src/lib/extraction.ts` at `/api/extract` instead of `https://generativelanguage.googleapis.com/...` and drop the key from the URL.
-3. Set `GEMINI_API_KEY` (server-only) in Vercel instead of `VITE_GEMINI_API_KEY`.
+This means the static site can stay public (no per-site password needed) while the only secret lives on the server and the only people who can use it are your users. Because PDF/paste extraction now needs a session, users **must be signed in** to import recipes.
+
+> ⚠️ **Never** reintroduce a `VITE_`-prefixed key. Vite inlines any `VITE_*` variable into the public client JS — that is exactly how the original key was harvested.
 
 ## Cloud sync (optional, free) — sign in to sync across devices
 

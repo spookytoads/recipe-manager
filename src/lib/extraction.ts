@@ -1,11 +1,12 @@
 import type { Category, Ingredient, Nutrition, Recipe, Step } from '../types'
 import { CATEGORIES, NUTRITION_FIELDS } from '../types'
 import { uid } from './util'
+import { supabase } from './supabase'
 
-// Google Gemini — free tier reads PDFs (up to 1000 pages) and returns JSON.
-// gemini-2.5-flash is the current stable free-tier model (10 req/min, 250/day).
-const GEMINI_MODEL = 'gemini-2.5-flash'
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`
+// Extraction runs through our own auth-gated serverless proxy (/api/extract),
+// which holds the Gemini key server-side and forwards to gemini-2.5-flash. The
+// model name lives in the proxy (api/extract.ts); keep the two in sync.
+const EXTRACT_URL = '/api/extract'
 
 // We split long PDFs into sections of this size so a single request's JSON
 // output stays under the token ceiling. If a section's output is still too big
@@ -194,14 +195,21 @@ function parseRecipes(text: string, sourceFile: string): Recipe[] {
   return recipes
 }
 
-function getApiKey(): string {
-  const apiKey = import.meta.env.VITE_GEMINI_API_KEY
-  if (!apiKey) {
-    throw new RecipeExtractionError(
-      'No API key configured. Set VITE_GEMINI_API_KEY (get a free key at aistudio.google.com).'
-    )
+/**
+ * Get the signed-in user's Supabase access token. The Gemini key no longer lives
+ * in the browser — extraction goes through the auth-gated /api/extract function,
+ * which requires this token, so only signed-in users can use the Gemini quota.
+ */
+async function getAuthToken(): Promise<string> {
+  if (!supabase) {
+    throw new RecipeExtractionError('Recipe import needs cloud sync — sign in to import recipes.')
   }
-  return apiKey
+  const { data } = await supabase.auth.getSession()
+  const token = data.session?.access_token
+  if (!token) {
+    throw new RecipeExtractionError('Please sign in to import recipes.')
+  }
+  return token
 }
 
 // How many extraction requests run at once, and the minimum spacing between
@@ -221,7 +229,7 @@ async function paceRequests(): Promise<void> {
 /** Call Gemini with the given content parts and return its raw text response. */
 async function callGemini(
   parts: unknown[],
-  apiKey: string,
+  token: string,
   opts?: { system?: string; maxTokens?: number }
 ): Promise<string> {
   await paceRequests()
@@ -230,9 +238,9 @@ async function callGemini(
   const timeout = window.setTimeout(() => controller.abort(), 180_000)
   let response: Response
   try {
-    response = await fetch(`${GEMINI_URL}?key=${encodeURIComponent(apiKey)}`, {
+    response = await fetch(EXTRACT_URL, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       signal: controller.signal,
       body: JSON.stringify({
         contents: [{ parts }],
@@ -262,8 +270,11 @@ async function callGemini(
     } catch {
       /* ignore parse errors */
     }
+    if (response.status === 401) {
+      throw new RecipeExtractionError('Your session expired — sign in again to import recipes.')
+    }
     if (response.status === 400 && /api key not valid/i.test(detail)) {
-      throw new RecipeExtractionError('API key was rejected. Double-check your Gemini key.')
+      throw new RecipeExtractionError('API key was rejected. Check the server GEMINI_API_KEY.')
     }
     if (response.status === 403) {
       throw new RecipeExtractionError('Access denied (403). Check that your Gemini key is valid and enabled.')
@@ -299,7 +310,7 @@ async function callGemini(
 }
 
 /** Send one base64 PDF section to Gemini and return its recipes. */
-async function extractFromBase64(base64: string, apiKey: string, sourceFile: string): Promise<Recipe[]> {
+async function extractFromBase64(base64: string, token: string, sourceFile: string): Promise<Recipe[]> {
   const text = await callGemini(
     [
       { inline_data: { mime_type: 'application/pdf', data: base64 } },
@@ -307,7 +318,7 @@ async function extractFromBase64(base64: string, apiKey: string, sourceFile: str
         text: 'Extract every recipe in this PDF as JSON, following the system instructions exactly. Return { "recipes": [...] }.',
       },
     ],
-    apiKey
+    token
   )
   return parseRecipes(text, sourceFile)
 }
@@ -323,13 +334,13 @@ function isTransient(err: unknown): boolean {
 /** Call extraction with backoff retries for transient errors (rate limits, network). */
 async function extractWithRetry(
   base64: string,
-  apiKey: string,
+  token: string,
   sourceFile: string,
   onProgress?: (message: string) => void
 ): Promise<Recipe[]> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await extractFromBase64(base64, apiKey, sourceFile)
+      return await extractFromBase64(base64, token, sourceFile)
     } catch (err) {
       if (isTransient(err) && attempt < 3) {
         const waitS = 8 * (attempt + 1)
@@ -374,13 +385,13 @@ interface InventoryItem {
 }
 
 /** One cheap pass over the whole PDF: list every recipe title + start page. */
-async function listRecipeTitles(base64: string, apiKey: string): Promise<InventoryItem[]> {
+async function listRecipeTitles(base64: string, token: string): Promise<InventoryItem[]> {
   const text = await callGemini(
     [
       { inline_data: { mime_type: 'application/pdf', data: base64 } },
       { text: 'List every recipe in this PDF as JSON, following the system instructions exactly.' },
     ],
-    apiKey,
+    token,
     { system: INVENTORY_PROMPT, maxTokens: 16000 }
   )
   let parsed: unknown
@@ -427,7 +438,7 @@ export async function extractRecipesFromPdf(
   file: File,
   onProgress?: (message: string) => void
 ): Promise<ExtractionResult> {
-  const apiKey = getApiKey()
+  const token = await getAuthToken()
   const buffer = await file.arrayBuffer()
 
   // Lazy-load pdf-lib only when a PDF is actually uploaded.
@@ -443,7 +454,7 @@ export async function extractRecipesFromPdf(
     // Can't parse the PDF structure — send the whole file as one request.
     const recipes = await extractWithRetry(
       bytesToBase64(new Uint8Array(buffer)),
-      apiKey,
+      token,
       file.name,
       onProgress
     )
@@ -470,7 +481,7 @@ export async function extractRecipesFromPdf(
   if (total > CHUNK_PAGES) {
     onProgress?.('Indexing the recipes in this PDF…')
     try {
-      inventory = await listRecipeTitles(bytesToBase64(new Uint8Array(buffer)), apiKey)
+      inventory = await listRecipeTitles(bytesToBase64(new Uint8Array(buffer)), token)
     } catch {
       inventory = [] // purely an enhancement — extraction proceeds without it
     }
@@ -507,7 +518,7 @@ export async function extractRecipesFromPdf(
       )
       try {
         const base64 = await renderRange(start, end)
-        const recipes = await extractWithRetry(base64, apiKey, file.name, onProgress)
+        const recipes = await extractWithRetry(base64, token, file.name, onProgress)
         all.push(...recipes)
       } catch (err) {
         lastError = err
@@ -566,7 +577,7 @@ export async function extractRecipesFromPdf(
           try {
             const recipes = await extractWithRetry(
               await renderRange(range[0], range[1]),
-              apiKey,
+              token,
               file.name,
               onProgress
             )
@@ -600,7 +611,7 @@ export async function extractRecipesFromPdf(
  * Powers the "paste & parse" path in the manual Add Recipe form.
  */
 export async function extractRecipesFromText(rawText: string): Promise<ExtractionResult> {
-  const apiKey = getApiKey()
+  const token = await getAuthToken()
   const trimmed = rawText.trim()
   if (!trimmed) {
     throw new RecipeExtractionError('Paste some recipe text first.')
@@ -611,7 +622,7 @@ export async function extractRecipesFromText(rawText: string): Promise<Extractio
         text: `Extract every recipe from the following text as JSON, following the system instructions exactly. Return { "recipes": [...] }.\n\n---\n${trimmed}`,
       },
     ],
-    apiKey
+    token
   )
   const recipes = dedupeByTitle(parseRecipes(text, 'pasted-text'))
   if (recipes.length === 0) {
