@@ -1,9 +1,9 @@
+import type { PDFFont, PDFPage, RGB } from 'pdf-lib'
 import type { Recipe } from '../types'
 import { NUTRITION_FIELDS } from '../types'
 import { formatMeasure, formatQuantity, proteinLabel, sourceLabel } from './util'
 
-const esc = (s: string): string =>
-  s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] as string)
+export type ExportResult = 'shared' | 'downloaded' | 'error'
 
 /** Group ingredients by their optional component group (e.g. "Sauce"), preserving order. */
 function groupIngredients(recipe: Recipe): { group: string | null; items: Recipe['ingredients'] }[] {
@@ -20,152 +20,282 @@ function groupIngredients(recipe: Recipe): { group: string | null; items: Recipe
   return order.map((g) => ({ group: g, items: map.get(g)! }))
 }
 
-const PRINT_STYLE_ID = 'recipe-print-style'
-const PRINT_ROOT_ID = 'recipe-print-root'
+const slug = (s: string): string =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60) || 'recipe'
 
 /**
- * Print-only CSS. The recipe node is hidden on screen and only revealed while
- * printing, at which point the app (#root) is hidden instead. All selectors are
- * scoped under #recipe-print-root so they never touch the running app.
+ * Build a real, text-selectable PDF of the recipe with pdf-lib and lay it out by
+ * hand (page size US Letter). Returns the PDF bytes.
  *
- * We print the CURRENT document rather than opening a popup window: iOS
- * home-screen PWAs (standalone mode) open popups as a chrome-less page with no
- * back button, no share sheet and unreliable window.print() — the cause of the
- * "full white page you can't get out of" bug. Same-document printing brings up
- * iOS's native print sheet (with Share → Save to Files / PDF) and returns to the
- * app when dismissed. @page margins mean the status bar is never involved.
+ * We generate the file ourselves rather than using window.print(): iOS
+ * home-screen PWAs (standalone mode) do not implement window.print() at all —
+ * it silently does nothing — which is why "Export PDF" appeared dead on iPhone.
  */
-const printCss = `
-#${PRINT_ROOT_ID} { display: none; }
-@media print {
-  @page { margin: 18mm; }
-  html, body { height: auto !important; background: #fff !important; }
-  body { margin: 0 !important; padding: 0 !important; }
-  /* Hide the live app; show only the recipe. */
-  body > *:not(#${PRINT_ROOT_ID}) { display: none !important; }
-  #${PRINT_ROOT_ID} {
-    display: block !important;
-    position: static !important;
-    color: #1f1d2e;
-    font-family: Georgia, 'Times New Roman', serif;
-    line-height: 1.5;
+async function buildPdf(recipe: Recipe): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib')
+
+  const col = {
+    title: rgb(0.173, 0.125, 0.831), // #2C20D4
+    cuisine: rgb(0.42, 0.4, 0.659), // #6b66a8
+    meta: rgb(0.29, 0.275, 0.439), // #4a4670
+    body: rgb(0.122, 0.114, 0.18), // #1f1d2e
+    section: rgb(1, 0.369, 0.2), // #FF5E33
+    group: rgb(0.173, 0.125, 0.831), // #2C20D4
+    measure: rgb(0.353, 0.322, 0.627), // #5A52A0
+    nutVal: rgb(0.133, 0.102, 0.478), // #221A7A
+    nutLabel: rgb(0.537, 0.514, 0.753), // #8983C0
+    tagBg: rgb(0.741, 0.812, 0.31), // #BDCF4F
+    tagText: rgb(0.165, 0.145, 0.251), // #2a2540
+    rule: rgb(0.9, 0.894, 0.945), // light divider
+    src: rgb(0.612, 0.596, 0.733), // #9c98bb
   }
-  #${PRINT_ROOT_ID} * { -webkit-print-color-adjust: exact; print-color-adjust: exact; box-sizing: border-box; }
-  #${PRINT_ROOT_ID} .meta,
-  #${PRINT_ROOT_ID} .ing em,
-  #${PRINT_ROOT_ID} .src,
-  #${PRINT_ROOT_ID} .n span,
-  #${PRINT_ROOT_ID} .tag,
-  #${PRINT_ROOT_ID} h2,
-  #${PRINT_ROOT_ID} h3 { font-family: 'Helvetica Neue', Arial, sans-serif; }
-  #${PRINT_ROOT_ID} h1 { font-size: 28px; margin: 0 0 4px; color: #2C20D4; }
-  #${PRINT_ROOT_ID} .cuisine { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: #6b66a8; margin-bottom: 12px; }
-  #${PRINT_ROOT_ID} .meta { font-size: 12px; color: #4a4670; display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; }
-  #${PRINT_ROOT_ID} .tags { margin-bottom: 16px; }
-  #${PRINT_ROOT_ID} .tag { display: inline-block; font-size: 11px; font-weight: 600; color: #2a2540; background: #BDCF4F; border-radius: 4px; padding: 2px 9px; margin-right: 6px; }
-  #${PRINT_ROOT_ID} .nut { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
-  #${PRINT_ROOT_ID} .n { border: 1px solid #e3e0ef; border-radius: 8px; padding: 6px 12px; text-align: center; min-width: 64px; }
-  #${PRINT_ROOT_ID} .n b { display: block; font-family: Georgia, serif; font-size: 16px; color: #221A7A; }
-  #${PRINT_ROOT_ID} .n b i { font-style: normal; font-size: 10px; color: #8983C0; }
-  #${PRINT_ROOT_ID} .n span { display: block; font-size: 9px; letter-spacing: .06em; text-transform: uppercase; color: #8983C0; }
-  #${PRINT_ROOT_ID} h2 { font-size: 13px; letter-spacing: .1em; text-transform: uppercase; color: #FF5E33; margin: 22px 0 8px; border-bottom: 1px solid #eee; padding-bottom: 4px; }
-  #${PRINT_ROOT_ID} h4 { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 12px; color: #2C20D4; margin: 12px 0 4px; }
-  #${PRINT_ROOT_ID} ul.ing { list-style: none; margin: 0; padding: 0; }
-  #${PRINT_ROOT_ID} ul.ing li { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-bottom: 1px dotted #e7e5f2; }
-  #${PRINT_ROOT_ID} ul.ing em { font-style: normal; font-size: 12px; color: #5A52A0; white-space: nowrap; }
-  #${PRINT_ROOT_ID} ol.steps { margin: 0; padding-left: 20px; }
-  #${PRINT_ROOT_ID} ol.steps li { margin-bottom: 9px; }
-  #${PRINT_ROOT_ID} .src { margin-top: 26px; font-size: 11px; color: #9c98bb; border-top: 1px solid #eee; padding-top: 8px; }
-}
-`
 
-/** Build just the recipe body markup (no <html>/<head>), scoped to the print root. */
-function recipeMarkup(recipe: Recipe): string {
+  const doc = await PDFDocument.create()
+  const helv = await doc.embedFont(StandardFonts.Helvetica)
+  const helvB = await doc.embedFont(StandardFonts.HelveticaBold)
+  const serif = await doc.embedFont(StandardFonts.TimesRoman)
+  const serifB = await doc.embedFont(StandardFonts.TimesRomanBold)
+
+  const PAGE_W = 612
+  const PAGE_H = 792
+  const M = 54
+  const contentW = PAGE_W - M * 2
+
+  let page: PDFPage = doc.addPage([PAGE_W, PAGE_H])
+  let y = PAGE_H - M // y = top of the next thing to draw
+
+  const newPage = () => {
+    page = doc.addPage([PAGE_W, PAGE_H])
+    y = PAGE_H - M
+  }
+  const ensure = (h: number) => {
+    if (y - h < M) newPage()
+  }
+
+  const wrap = (str: string, font: PDFFont, size: number, maxW: number): string[] => {
+    const words = String(str).split(/\s+/).filter(Boolean)
+    const lines: string[] = []
+    let cur = ''
+    for (const w of words) {
+      const t = cur ? `${cur} ${w}` : w
+      if (!cur || font.widthOfTextAtSize(t, size) <= maxW) cur = t
+      else {
+        lines.push(cur)
+        cur = w
+      }
+    }
+    if (cur) lines.push(cur)
+    return lines.length ? lines : ['']
+  }
+
+  /** Draw a (possibly wrapping) block of text at the left margin + optional indent. */
+  const block = (
+    str: string,
+    opts: { font: PDFFont; size: number; color: RGB; x?: number; maxW?: number; gap?: number; lead?: number }
+  ) => {
+    const { font, size, color } = opts
+    const x = opts.x ?? M
+    const maxW = opts.maxW ?? PAGE_W - x - M
+    const lead = opts.lead ?? 1.32
+    const lineH = size * lead
+    for (const ln of wrap(str, font, size, maxW)) {
+      ensure(lineH)
+      page.drawText(ln, { x, y: y - size, size, font, color })
+      y -= lineH
+    }
+    if (opts.gap) y -= opts.gap
+  }
+
+  const rule = (gapBefore = 4, gapAfter = 8) => {
+    y -= gapBefore
+    ensure(1)
+    page.drawLine({ start: { x: M, y }, end: { x: M + contentW, y }, thickness: 1, color: col.rule })
+    y -= gapAfter
+  }
+
+  // --- Header ---
+  block(recipe.cuisine.toUpperCase(), { font: helv, size: 10, color: col.cuisine, gap: 4 })
+  block(recipe.title, { font: serifB, size: 26, color: col.title, gap: 6 })
+
+  const metaParts = [
+    `Prep ${recipe.prepTime}`,
+    `Cook ${recipe.cookTime}`,
+    `Serves ${recipe.servings}${recipe.servingSize ? ` · ${recipe.servingSize}` : ''}`,
+  ]
+  block(metaParts.join('    ·    '), { font: helv, size: 10.5, color: col.meta, gap: 10 })
+
+  // --- Protein tags as chips ---
+  if (recipe.protein.length) {
+    const size = 9
+    const chipH = 16
+    const padX = 9
+    const gap = 6
+    let x = M
+    ensure(chipH + 4)
+    for (const p of recipe.protein) {
+      const label = proteinLabel(p)
+      const w = helvB.widthOfTextAtSize(label, size) + padX * 2
+      if (x + w > M + contentW) {
+        y -= chipH + gap
+        x = M
+        ensure(chipH + 4)
+      }
+      page.drawRectangle({
+        x,
+        y: y - chipH,
+        width: w,
+        height: chipH,
+        color: col.tagBg,
+        borderWidth: 0,
+      })
+      page.drawText(label, {
+        x: x + padX,
+        y: y - chipH + (chipH - size) / 2 + 1,
+        size,
+        font: helvB,
+        color: col.tagText,
+      })
+      x += w + gap
+    }
+    y -= chipH + 12
+  }
+
+  // --- Nutrition (single wrapped line of value + label pairs) ---
   const nut = recipe.nutrition
-  const nutRow =
-    nut &&
-    NUTRITION_FIELDS.filter((f) => typeof nut[f.key] === 'number')
-      .map(
-        (f) =>
-          `<div class="n"><b>${formatQuantity(nut[f.key] as number)}${
-            f.unit ? `<i>${f.unit}</i>` : ''
-          }</b><span>${esc(f.label)}</span></div>`
-      )
-      .join('')
+  if (nut) {
+    const parts = NUTRITION_FIELDS.filter((f) => typeof nut[f.key] === 'number').map(
+      (f) => `${formatQuantity(nut[f.key] as number)}${f.unit ?? ''} ${f.label}`
+    )
+    if (parts.length) {
+      block(parts.join('   ·   '), { font: helv, size: 10, color: col.nutLabel, gap: 10 })
+    }
+  }
 
-  const ingHtml = groupIngredients(recipe)
-    .map(({ group, items }) => {
-      const rows = items
-        .map(
-          (i) =>
-            `<li><span>${esc(i.name)}</span><em>${esc(
-              formatMeasure(i.quantity, i.unit, i.altQuantity, i.altUnit)
-            )}</em></li>`
-        )
-        .join('')
-      return `${group ? `<h4>${esc(group)}</h4>` : ''}<ul class="ing">${rows}</ul>`
-    })
-    .join('')
+  // --- Ingredients ---
+  block('INGREDIENTS', { font: helvB, size: 12, color: col.section })
+  rule(2, 10)
 
-  const stepsHtml = recipe.steps.map((s) => `<li>${esc(s.instruction)}</li>`).join('')
-  const tagsHtml = recipe.protein.map((p) => `<span class="tag">${esc(proteinLabel(p))}</span>`).join('')
+  const nameSize = 11
+  const measSize = 10
+  for (const { group, items } of groupIngredients(recipe)) {
+    if (group) block(group, { font: helvB, size: 11, color: col.group, gap: 3 })
+    for (const i of items) {
+      const meas = formatMeasure(i.quantity, i.unit, i.altQuantity, i.altUnit)
+      const measW = meas ? serif.widthOfTextAtSize(meas, measSize) : 0
+      const nameMaxW = contentW - measW - 16
+      const nameLines = wrap(i.name, serif, nameSize, nameMaxW)
+      const rowH = nameLines.length * nameSize * 1.3 + 5
+      ensure(rowH)
+      const rowTop = y
+      // name (left, may wrap)
+      let ly = rowTop
+      for (const ln of nameLines) {
+        page.drawText(ln, { x: M, y: ly - nameSize, size: nameSize, font: serif, color: col.body })
+        ly -= nameSize * 1.3
+      }
+      // measure (right-aligned on the first line)
+      if (meas) {
+        page.drawText(meas, {
+          x: M + contentW - measW,
+          y: rowTop - nameSize,
+          size: measSize,
+          font: serif,
+          color: col.measure,
+        })
+      }
+      y = ly - 3
+      // thin divider
+      page.drawLine({ start: { x: M, y: y + 1 }, end: { x: M + contentW, y: y + 1 }, thickness: 0.5, color: col.rule })
+    }
+    y -= 4
+  }
 
-  return `
-  <div class="cuisine">${esc(recipe.cuisine)}</div>
-  <h1>${esc(recipe.title)}</h1>
-  <div class="meta">
-    <span>Prep ${esc(recipe.prepTime)}</span><span>Cook ${esc(recipe.cookTime)}</span>
-    <span>Serves ${recipe.servings}${recipe.servingSize ? ` · ${esc(recipe.servingSize)}` : ''}</span>
-  </div>
-  ${tagsHtml ? `<div class="tags">${tagsHtml}</div>` : ''}
-  ${nutRow ? `<div class="nut">${nutRow}</div>` : ''}
-  <h2>Ingredients</h2>
-  ${ingHtml}
-  <h2>Instructions</h2>
-  <ol class="steps">${stepsHtml}</ol>
-  <div class="src">From ${esc(sourceLabel(recipe.sourceFile))} · shared from Recipe Manager</div>`
+  // --- Instructions ---
+  y -= 6
+  block('INSTRUCTIONS', { font: helvB, size: 12, color: col.section })
+  rule(2, 10)
+
+  const stepSize = 11
+  const numW = 22
+  recipe.steps.forEach((s, idx) => {
+    const n = `${idx + 1}.`
+    const lines = wrap(s.instruction, serif, stepSize, contentW - numW)
+    const blockH = lines.length * stepSize * 1.4
+    ensure(blockH + 4)
+    const top = y
+    page.drawText(n, { x: M, y: top - stepSize, size: stepSize, font: serifB, color: col.title })
+    let ly = top
+    for (const ln of lines) {
+      page.drawText(ln, { x: M + numW, y: ly - stepSize, size: stepSize, font: serif, color: col.body })
+      ly -= stepSize * 1.4
+    }
+    y = ly - 5
+  })
+
+  // --- Source footer ---
+  y -= 10
+  rule(2, 8)
+  block(`From ${sourceLabel(recipe.sourceFile)} · shared from Recipe Manager`, {
+    font: helv,
+    size: 9.5,
+    color: col.src,
+  })
+
+  return doc.save()
 }
 
 /**
- * Render a print-ready view of a recipe and trigger the browser's print dialog,
- * so it can be saved or shared as a PDF. Prints the current document (no popup)
- * so it works inside an iOS home-screen PWA. Always returns true.
+ * Generate a PDF of the recipe and hand it to the OS. On iOS (including
+ * home-screen PWAs) this opens the native share sheet (Save to Files, AirDrop,
+ * Messages, …) via the Web Share API; elsewhere it downloads the file.
+ *
+ * Returns 'shared' when the OS share sheet was used (or the user dismissed it),
+ * 'downloaded' when the file was downloaded, or 'error' if the PDF could not be
+ * generated.
  */
-export function exportRecipePdf(recipe: Recipe): boolean {
-  // Clear any leftovers from a previous export.
-  document.getElementById(PRINT_STYLE_ID)?.remove()
-  document.getElementById(PRINT_ROOT_ID)?.remove()
-
-  const style = document.createElement('style')
-  style.id = PRINT_STYLE_ID
-  style.textContent = printCss
-  document.head.appendChild(style)
-
-  const root = document.createElement('div')
-  root.id = PRINT_ROOT_ID
-  root.innerHTML = recipeMarkup(recipe)
-  document.body.appendChild(root)
-
-  let done = false
-  const cleanup = () => {
-    if (done) return
-    done = true
-    root.remove()
-    style.remove()
-    window.removeEventListener('afterprint', cleanup)
+export async function exportRecipePdf(recipe: Recipe): Promise<ExportResult> {
+  let bytes: Uint8Array
+  try {
+    bytes = await buildPdf(recipe)
+  } catch (err) {
+    console.error('PDF export failed', err)
+    return 'error'
   }
-  window.addEventListener('afterprint', cleanup)
-  // Fallback in case afterprint never fires (older iOS standalone).
-  window.setTimeout(cleanup, 60000)
 
-  // Let layout settle, then open the native print / share sheet.
-  window.setTimeout(() => {
-    try {
-      window.print()
-    } catch {
-      cleanup()
+  const filename = `${slug(recipe.title)}.pdf`
+  // Copy into a fresh ArrayBuffer so the Blob gets a clean, correctly-typed buffer.
+  const buf = bytes.slice().buffer
+  const blob = new Blob([buf], { type: 'application/pdf' })
+
+  // Prefer the native share sheet when it can share files (iOS Safari + PWAs).
+  const nav = navigator as Navigator & {
+    canShare?: (data?: ShareData) => boolean
+  }
+  try {
+    const file = new File([blob], filename, { type: 'application/pdf' })
+    if (typeof nav.canShare === 'function' && nav.canShare({ files: [file] })) {
+      await nav.share({ files: [file], title: recipe.title })
+      return 'shared'
     }
-  }, 100)
+  } catch (err) {
+    // User cancelled the share sheet — treat as success, don't also download.
+    if (err && (err as DOMException).name === 'AbortError') return 'shared'
+    // Otherwise fall through to a download.
+  }
 
-  return true
+  // Fallback: trigger a download (desktop browsers, Android without file share).
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.rel = 'noopener'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10000)
+  return 'downloaded'
 }

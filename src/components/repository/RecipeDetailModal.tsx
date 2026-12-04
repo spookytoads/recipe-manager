@@ -66,10 +66,12 @@ export function RecipeDetailModal({
     onClose()
   }
 
-  const handleExportPdf = () => {
-    const ok = exportRecipePdf(recipe)
-    if (!ok) {
-      pushToast('Allow pop-ups for this site to export a PDF', 'error')
+  const handleExportPdf = async () => {
+    const result = await exportRecipePdf(recipe)
+    if (result === 'error') {
+      pushToast('Could not generate the PDF — please try again', 'error')
+    } else if (result === 'downloaded') {
+      pushToast('Recipe PDF downloaded', 'success')
     }
   }
 
