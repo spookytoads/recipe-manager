@@ -28,6 +28,46 @@ const slug = (s: string): string =>
     .slice(0, 60) || 'recipe'
 
 /**
+ * Map characters the PDF standard fonts (WinAnsi encoding) can't represent to
+ * safe equivalents. Without this, a single "⅓ cup" (U+2153) — or an em-dash,
+ * curly quote, arrow, accented letter beyond Latin-1, etc. in extracted recipe
+ * text — makes pdf-lib throw and the whole export fails. This is the real cause
+ * of "Could not generate the PDF" on real recipes (test data was plain ASCII).
+ */
+const CHAR_MAP: Record<string, string> = {
+  '½': '1/2', '⅓': '1/3', '⅔': '2/3', '¼': '1/4', '¾': '3/4',
+  '⅕': '1/5', '⅖': '2/5', '⅗': '3/5', '⅘': '4/5', '⅙': '1/6', '⅚': '5/6',
+  '⅐': '1/7', '⅛': '1/8', '⅜': '3/8', '⅝': '5/8', '⅞': '7/8', '⅑': '1/9', '⅒': '1/10',
+  '⁄': '/', '×': 'x', '÷': '/', '−': '-', '–': '-', '—': '-', '‐': '-', '‑': '-',
+  '“': '"', '”': '"', '„': '"', '‘': "'", '’': "'", '‚': ',', '•': '-', '·': '·',
+  '…': '...', '→': '->', '⇒': '=>', '≈': '~', '≤': '<=', '≥': '>=', '≠': '!=',
+  '™': '(TM)', '℃': '°C', '℉': '°F', ' ': ' ', ' ': ' ', ' ': ' ', '​': '',
+}
+
+/** Make a string safe to draw with a WinAnsi standard font. */
+function toWinAnsi(input: string): string {
+  let s = String(input)
+  for (const [k, v] of Object.entries(CHAR_MAP)) {
+    if (s.includes(k)) s = s.split(k).join(v)
+  }
+  s = s.normalize('NFKC')
+  let out = ''
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0
+    if (cp === 9 || cp === 10 || cp === 13) out += ' '
+    else if (cp >= 0x20 && cp <= 0x7e) out += ch // ASCII
+    else if (cp >= 0xa0 && cp <= 0xff) out += ch // Latin-1 (WinAnsi-encodable)
+    else {
+      // Last resort: strip accents (é→e) / decompose; replace anything still
+      // non-Latin-1 with '?'.
+      const d = ch.normalize('NFKD').replace(/[̀-ͯ]/g, '')
+      out += d && [...d].every((c) => (c.codePointAt(0) ?? 0) <= 0xff) ? d : '?'
+    }
+  }
+  return out
+}
+
+/**
  * Build a real, text-selectable PDF of the recipe with pdf-lib and lay it out by
  * hand (page size US Letter). Returns the PDF bytes.
  *
@@ -77,7 +117,7 @@ async function buildPdf(recipe: Recipe): Promise<Uint8Array> {
   }
 
   const wrap = (str: string, font: PDFFont, size: number, maxW: number): string[] => {
-    const words = String(str).split(/\s+/).filter(Boolean)
+    const words = toWinAnsi(String(str)).split(/\s+/).filter(Boolean)
     const lines: string[] = []
     let cur = ''
     for (const w of words) {
@@ -137,7 +177,7 @@ async function buildPdf(recipe: Recipe): Promise<Uint8Array> {
     let x = M
     ensure(chipH + 4)
     for (const p of recipe.protein) {
-      const label = proteinLabel(p)
+      const label = toWinAnsi(proteinLabel(p))
       const w = helvB.widthOfTextAtSize(label, size) + padX * 2
       if (x + w > M + contentW) {
         y -= chipH + gap
@@ -184,7 +224,7 @@ async function buildPdf(recipe: Recipe): Promise<Uint8Array> {
   for (const { group, items } of groupIngredients(recipe)) {
     if (group) block(group, { font: helvB, size: 11, color: col.group, gap: 3 })
     for (const i of items) {
-      const meas = formatMeasure(i.quantity, i.unit, i.altQuantity, i.altUnit)
+      const meas = toWinAnsi(formatMeasure(i.quantity, i.unit, i.altQuantity, i.altUnit))
       const measW = meas ? serif.widthOfTextAtSize(meas, measSize) : 0
       const nameMaxW = contentW - measW - 16
       const nameLines = wrap(i.name, serif, nameSize, nameMaxW)
