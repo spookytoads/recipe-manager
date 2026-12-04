@@ -55,7 +55,7 @@ export function NavBar() {
   }
 
   return (
-    <header className="sticky top-0 z-40 border-b border-white/10 bg-royal/95 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-white/10 bg-royal/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
       <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 sm:px-6">
         <button
           onClick={() => setSection('repository')}

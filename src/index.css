@@ -19,9 +19,13 @@ body {
   color: #1e293b;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  /* Respect iOS safe areas */
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
+  /* Respect iOS safe areas. The TOP inset is intentionally NOT applied here:
+     the sticky header owns it (it pads its own content down and paints the
+     status-bar / Dynamic Island area with its blur), and the toaster offsets
+     itself below the inset. A sticky/fixed element pins to the viewport, not
+     this padded body, so relying on body padding-top let them slide under the
+     island. */
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 /* Touch-friendly: remove tap highlight, keep tap targets comfortable */
